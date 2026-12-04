@@ -79,11 +79,14 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.sshj)
+    implementation(libs.eddsa)
     implementation(libs.bcprov)
+    implementation(libs.bcpkix)
     ksp(libs.androidx.room.compiler)
 
     testImplementation(libs.junit)
     testImplementation(libs.turbine)
+    testImplementation(libs.mina.sshd)
     androidTestImplementation(libs.mina.sshd)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

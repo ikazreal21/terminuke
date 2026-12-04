@@ -32,11 +32,13 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -83,9 +85,12 @@ import com.terminuke.app.service.SshService
 import com.terminuke.app.ssh.HostKeyInfo
 import com.terminuke.app.ssh.SessionState
 import com.terminuke.app.terminal.RemoteTerminalBridge
+import com.terminuke.app.terminal.TerminalKeyBar
 import com.terminuke.app.terminal.terminalFontSizePixels
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -97,7 +102,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class AppPage { HOSTS, KEYS, SETTINGS }
 
-private object ArchivePalette {
+internal object ArchivePalette {
     val paper = Color(0xFFE9E3D8)
     val white = Color(0xFFF7F5F0)
     val graphite = Color(0xFF292826)
@@ -116,7 +121,11 @@ private fun TerminukeScreen(container: AppContainer) {
     var page by remember { mutableStateOf(AppPage.HOSTS) }
     var search by remember { mutableStateOf("") }
     val hosts by remember(search) { container.hosts.observe(search) }.collectAsState(initial = emptyList())
+    val allHosts by container.hosts.observe("").collectAsState(initial = emptyList())
     val keys by container.keys.observe().collectAsState(initial = emptyList())
+    val hostsWithSavedPasswords = remember(allHosts) {
+        allHosts.filter { container.passwords.hasSavedPassword(it.id) }.mapTo(mutableSetOf()) { it.id }
+    }
     val session by container.sessions.state.collectAsState()
     val settings by container.settings.settings.collectAsState(initial = com.terminuke.app.data.AppSettings())
     val stopSession: () -> Unit = {
@@ -127,6 +136,8 @@ private fun TerminukeScreen(container: AppContainer) {
     var showNewHost by remember { mutableStateOf(false) }
     var connectingHost by remember { mutableStateOf<HostEntity?>(null) }
     var pendingDelete by remember { mutableStateOf<HostEntity?>(null) }
+    var installingKey by remember { mutableStateOf<SshKeyEntity?>(null) }
+    var operationNotice by remember { mutableStateOf<Pair<String, String>?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(settings.secureFlag) {
@@ -205,6 +216,7 @@ private fun TerminukeScreen(container: AppContainer) {
                     scope.launch { runCatching { container.keys.generateRsa("RSA-3072 key") }.onFailure { errorMessage = it.message } }
                 },
                 onImport = { keyImportLauncher.launch(arrayOf("*/*")) },
+                onInstall = { installingKey = it },
                 onDelete = { key -> scope.launch { runCatching { container.keys.delete(key.alias) }.onFailure { errorMessage = it.message } } },
                 modifier = Modifier.padding(padding),
             )
@@ -224,12 +236,23 @@ private fun TerminukeScreen(container: AppContainer) {
         HostEditorDialog(
             host = editingHost,
             keys = keys,
+            hasSavedPassword = editingHost?.id?.let(container.passwords::hasSavedPassword) == true,
             onDismiss = { showNewHost = false; editingHost = null },
-            onSave = { input ->
+            onSave = { input, rememberPassword, passwordToStore ->
                 scope.launch {
-                    runCatching { container.hosts.save(input) }
-                        .onSuccess { showNewHost = false; editingHost = null }
-                        .onFailure { errorMessage = it.message }
+                    try {
+                        val hostId = container.hosts.save(input)
+                        withContext(Dispatchers.IO) {
+                            if (input.authType != "password" || !rememberPassword) container.passwords.delete(hostId)
+                            else if (passwordToStore != null) container.passwords.save(hostId, passwordToStore)
+                        }
+                        showNewHost = false
+                        editingHost = null
+                    } catch (error: Exception) {
+                        errorMessage = error.message
+                    } finally {
+                        passwordToStore?.fill('\u0000')
+                    }
                 }
             },
         )
@@ -239,18 +262,87 @@ private fun TerminukeScreen(container: AppContainer) {
         ConnectDialog(
             host = host,
             keys = keys,
+            hasSavedPassword = host.id in hostsWithSavedPasswords,
             onDismiss = { connectingHost = null },
-            onConnect = { password, keyPassphrase, selectedKey ->
+            onConnect = { password, keyPassphrase, selectedKey, useSavedPassword ->
                 connectingHost = null
                 if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                     notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
                 ContextCompat.startForegroundService(context, Intent(context, SshService::class.java))
                 scope.launch {
-                    runCatching {
-                        val pem = selectedKey?.let { container.keys.loadPrivatePem(it.alias) }
-                        container.sessions.connect(host, password?.toCharArray(), pem, keyPassphrase?.toCharArray())
-                    }.onFailure { errorMessage = it.message }
+                    var passwordChars: CharArray? = null
+                    var privatePem: ByteArray? = null
+                    try {
+                        privatePem = selectedKey?.let { withContext(Dispatchers.IO) { container.keys.loadPrivatePem(it.alias) } }
+                        passwordChars = when {
+                            host.authType != "password" -> null
+                            useSavedPassword -> withContext(Dispatchers.IO) { container.passwords.load(host.id) }
+                                ?: error("No saved password is available for this host.")
+                            else -> password?.toCharArray()
+                        }
+                        container.sessions.connect(host, passwordChars, privatePem, keyPassphrase?.toCharArray())
+                        passwordChars = null // The session manager owns and clears it after authentication.
+                        privatePem = null
+                    } catch (error: Exception) {
+                        errorMessage = error.message
+                    } finally {
+                        passwordChars?.fill('\u0000')
+                        privatePem?.fill(0)
+                    }
+                }
+            },
+        )
+    }
+
+    installingKey?.let { key ->
+        InstallKeyDialog(
+            key = key,
+            hosts = allHosts,
+            hostsWithSavedPasswords = hostsWithSavedPasswords,
+            onDismiss = { installingKey = null },
+            onInstall = { target, password, useSavedPassword, passphrase, useKeyForHost ->
+                installingKey = null
+                scope.launch {
+                    var passwordChars: CharArray? = null
+                    var privatePem: ByteArray? = null
+                    var keyPassphrase: CharArray? = passphrase?.toCharArray()
+                    var serverInstallCompleted = false
+                    try {
+                        passwordChars = if (useSavedPassword) {
+                            withContext(Dispatchers.IO) { container.passwords.load(target.id) }
+                                ?: error("No saved password is available for this host.")
+                        } else {
+                            password?.toCharArray() ?: error("Enter the server password to install this key.")
+                        }
+                        val publicLine = key.publicOpenSsh.takeIf { it.startsWith("ssh-") } ?: run {
+                            privatePem = withContext(Dispatchers.IO) { container.keys.loadPrivatePem(key.alias) }
+                            withContext(Dispatchers.IO) { container.keys.publicKeyLine(privatePem!!, keyPassphrase) }
+                        }
+                        val result = container.keyInstaller.install(target, passwordChars, publicLine)
+                        passwordChars = null // The installer clears the response after its SSH request.
+                        serverInstallCompleted = true
+                        if (useKeyForHost) {
+                            container.hosts.useKeyAuthentication(target.id, key.alias)
+                            operationNotice = "Key installed and selected" to
+                                "$result ${target.label} is now configured to use ${key.name} for future connections. Any saved host password was removed."
+                        } else {
+                            operationNotice = "Key installation" to
+                                "$result Edit this host and select SSH key authentication to connect with this key."
+                        }
+                    } catch (error: Exception) {
+                        operationNotice = if (serverInstallCompleted) {
+                            "Key installed; host setup incomplete" to
+                                "${error.message ?: "The host could not be updated."} The key is on the server, but this app could not select it for the host. Edit the host and choose SSH key authentication."
+                        } else {
+                            "Could not install key" to (error.message ?: "The remote server rejected key installation.")
+                        }
+                    } finally {
+                        passwordChars?.fill('\u0000')
+                        privatePem?.fill(0)
+                        keyPassphrase?.fill('\u0000')
+                        keyPassphrase = null
+                    }
                 }
             },
         )
@@ -297,6 +389,14 @@ private fun TerminukeScreen(container: AppContainer) {
     errorMessage?.let { message ->
         AlertDialog(onDismissRequest = { errorMessage = null; stopSession() }, title = { Text("Something went wrong") }, text = { Text(message) },
             confirmButton = { TextButton(onClick = { errorMessage = null; stopSession() }) { Text("OK") } })
+    }
+    operationNotice?.let { (title, message) ->
+        AlertDialog(
+            onDismissRequest = { operationNotice = null },
+            title = { Text(title) },
+            text = { Text(message) },
+            confirmButton = { TextButton(onClick = { operationNotice = null }) { Text("Close") } },
+        )
     }
 }
 
@@ -460,7 +560,13 @@ private fun EmptyArchive(onAdd: () -> Unit, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun HostEditorDialog(host: HostEntity?, keys: List<SshKeyEntity>, onDismiss: () -> Unit, onSave: (HostInput) -> Unit) {
+private fun HostEditorDialog(
+    host: HostEntity?,
+    keys: List<SshKeyEntity>,
+    hasSavedPassword: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (HostInput, Boolean, CharArray?) -> Unit,
+) {
     val maxFormHeight = LocalConfiguration.current.screenHeightDp.dp * 0.62f
     var label by remember(host) { mutableStateOf(host?.label.orEmpty()) }
     var hostname by remember(host) { mutableStateOf(host?.hostname.orEmpty()) }
@@ -468,6 +574,8 @@ private fun HostEditorDialog(host: HostEntity?, keys: List<SshKeyEntity>, onDism
     var username by remember(host) { mutableStateOf(host?.username.orEmpty()) }
     var authType by remember(host) { mutableStateOf(host?.authType ?: "password") }
     var keyAlias by remember(host) { mutableStateOf(host?.keyAlias) }
+    var rememberPassword by remember(host?.id) { mutableStateOf(hasSavedPassword) }
+    var password by remember(host?.id) { mutableStateOf("") }
     var errors by remember { mutableStateOf(emptyMap<String, String>()) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -496,6 +604,36 @@ private fun HostEditorDialog(host: HostEntity?, keys: List<SshKeyEntity>, onDism
                     }
                 }
                 if (authType == "key" && keyAlias == null) Text("Generate or import a key, then select it here.", color = MaterialTheme.colorScheme.error)
+                if (authType == "password") {
+                    Row(
+                        Modifier.fillMaxWidth().toggleable(
+                            value = rememberPassword,
+                            role = Role.Checkbox,
+                            onValueChange = { rememberPassword = it },
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = rememberPassword, onCheckedChange = null)
+                        Text("Save password on this device", modifier = Modifier.weight(1f))
+                    }
+                    if (rememberPassword) {
+                        Text(
+                            if (hasSavedPassword) "Enter a new password, or leave blank to keep the saved one."
+                            else "The password is encrypted with Android Keystore.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ArchivePalette.muted,
+                        )
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text(if (hasSavedPassword) "Replace saved password" else "Password to save") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                        )
+                        errors["password"]?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -504,8 +642,15 @@ private fun HostEditorDialog(host: HostEntity?, keys: List<SshKeyEntity>, onDism
                     id = host?.id ?: 0, label = label, hostname = hostname, port = port,
                     username = username, authType = authType, keyAlias = keyAlias.takeIf { authType == "key" },
                 )
-                errors = HostValidator.validate(input)
-                if (errors.isEmpty()) onSave(input)
+                val validationErrors = HostValidator.validate(input).toMutableMap()
+                if (input.authType == "password" && rememberPassword && !hasSavedPassword && password.isBlank()) {
+                    validationErrors["password"] = "Enter a password to save, or leave password saving off."
+                }
+                errors = validationErrors
+                if (errors.isEmpty()) {
+                    onSave(input, rememberPassword, password.takeIf { rememberPassword && it.isNotEmpty() }?.toCharArray())
+                    password = ""
+                }
             }) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
@@ -513,9 +658,16 @@ private fun HostEditorDialog(host: HostEntity?, keys: List<SshKeyEntity>, onDism
 }
 
 @Composable
-private fun ConnectDialog(host: HostEntity, keys: List<SshKeyEntity>, onDismiss: () -> Unit, onConnect: (String?, String?, SshKeyEntity?) -> Unit) {
+private fun ConnectDialog(
+    host: HostEntity,
+    keys: List<SshKeyEntity>,
+    hasSavedPassword: Boolean,
+    onDismiss: () -> Unit,
+    onConnect: (String?, String?, SshKeyEntity?, Boolean) -> Unit,
+) {
     var password by remember { mutableStateOf("") }
     var keyPassphrase by remember { mutableStateOf("") }
+    var useSavedPassword by remember(host.id) { mutableStateOf(hasSavedPassword) }
     val selectedKey = keys.firstOrNull { it.alias == host.keyAlias }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -526,21 +678,44 @@ private fun ConnectDialog(host: HostEntity, keys: List<SshKeyEntity>, onDismiss:
             } else if (host.authType == "key" && selectedKey != null) {
                 Column {
                     Text("Connect using ${selectedKey.name}. Private key material is decrypted only for this connection.")
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(keyPassphrase, { keyPassphrase = it }, label = { Text("Key passphrase (if set)") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                    if (selectedKey.publicOpenSsh.isBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(keyPassphrase, { keyPassphrase = it }, label = { Text("Key passphrase (if set)") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                    }
                 }
             } else if (host.authType == "key") {
                 Text("This host has no selected private key. Edit the host and choose a saved key.")
             } else {
                 Column {
-                    Text("Password is used for this connection only and is not saved.")
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(password, { password = it }, label = { Text("SSH password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                    if (hasSavedPassword) {
+                        Row(
+                            Modifier.fillMaxWidth().toggleable(
+                                value = useSavedPassword,
+                                role = Role.Checkbox,
+                                onValueChange = { useSavedPassword = it },
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = useSavedPassword, onCheckedChange = null)
+                            Text("Use saved password", modifier = Modifier.weight(1f))
+                        }
+                    } else {
+                        Text("Password is used for this connection only and is not saved.")
+                    }
+                    if (!hasSavedPassword || !useSavedPassword) {
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(password, { password = it }, label = { Text("SSH password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                    }
                 }
             }
         },
         confirmButton = { TextButton(enabled = host.authType != "key" || selectedKey != null, onClick = {
-            onConnect(password.takeIf { host.authType == "password" }, keyPassphrase.takeIf { selectedKey != null }, selectedKey)
+            onConnect(
+                password.takeIf { host.authType == "password" && (!hasSavedPassword || !useSavedPassword) },
+                keyPassphrase.takeIf { selectedKey?.publicOpenSsh.isNullOrBlank() && it.isNotEmpty() },
+                selectedKey,
+                host.authType == "password" && hasSavedPassword && useSavedPassword,
+            )
             password = ""
             keyPassphrase = ""
         }) { Text("Connect") } },
@@ -634,25 +809,20 @@ private fun SessionScreen(host: HostEntity, shell: com.terminuke.app.ssh.RemoteS
                 it.setTextSize(pixelSize)
             },
         )
-        Row(
-            Modifier.fillMaxWidth().background(ArchivePalette.graphite).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 7.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            listOf("ESC" to "\u001b", "TAB" to "\t", "CTRL-C" to "\u0003", "CTRL-D" to "\u0004", "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C", "|" to "|", "~" to "~")
-                .forEach { (label, value) ->
-                    OutlinedButton(
-                        onClick = { bridge.send(value.toByteArray()) },
-                        shape = RectangleShape,
-                        border = BorderStroke(1.dp, Color(0xFF625F59)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ArchivePalette.paper),
-                    ) { Text(label, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
-                }
-        }
+        TerminalKeyBar(bridge.terminalView, bridge.modifiers)
     }
 }
 
 @Composable
-private fun KeyList(keys: List<SshKeyEntity>, onGenerate: () -> Unit, onGenerateRsa: () -> Unit, onImport: () -> Unit, onDelete: (SshKeyEntity) -> Unit, modifier: Modifier = Modifier) {
+private fun KeyList(
+    keys: List<SshKeyEntity>,
+    onGenerate: () -> Unit,
+    onGenerateRsa: () -> Unit,
+    onImport: () -> Unit,
+    onInstall: (SshKeyEntity) -> Unit,
+    onDelete: (SshKeyEntity) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Column(modifier.fillMaxSize().background(ArchivePalette.paper).padding(horizontal = 22.dp)) {
         Column(Modifier.padding(top = 22.dp, bottom = 14.dp)) {
             Text("CREDENTIALS / LOCAL KEYRING", fontSize = 10.sp, letterSpacing = 1.6.sp, color = ArchivePalette.copper)
@@ -683,12 +853,128 @@ private fun KeyList(keys: List<SshKeyEntity>, onGenerate: () -> Unit, onGenerate
                             Text(key.name, fontSize = 20.sp, fontWeight = FontWeight.Light, color = ArchivePalette.ink)
                             Text(key.publicOpenSsh.ifBlank { "IMPORTED / PUBLIC PREVIEW UNAVAILABLE" }, fontFamily = FontFamily.Monospace, fontSize = 9.sp, color = ArchivePalette.muted, maxLines = 2)
                         }
-                        TextButton(onClick = { onDelete(key) }) { Text("REMOVE", fontSize = 10.sp, letterSpacing = 0.8.sp, color = ArchivePalette.copper) }
+                        Column(horizontalAlignment = Alignment.End) {
+                            TextButton(onClick = { onInstall(key) }) { Text("INSTALL", fontSize = 10.sp, letterSpacing = 0.8.sp, color = ArchivePalette.ink) }
+                            TextButton(onClick = { onDelete(key) }) { Text("REMOVE", fontSize = 10.sp, letterSpacing = 0.8.sp, color = ArchivePalette.copper) }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun InstallKeyDialog(
+    key: SshKeyEntity,
+    hosts: List<HostEntity>,
+    hostsWithSavedPasswords: Set<Long>,
+    onDismiss: () -> Unit,
+    onInstall: (HostEntity, String?, Boolean, String?, Boolean) -> Unit,
+) {
+    val maxDialogHeight = LocalConfiguration.current.screenHeightDp.dp * 0.66f
+    var selectedHostId by remember(key.alias, hosts) { mutableStateOf(hosts.firstOrNull()?.id) }
+    val selectedHost = hosts.firstOrNull { it.id == selectedHostId }
+    val hasSavedPassword = selectedHost?.id?.let { it in hostsWithSavedPasswords } == true
+    var useSavedPassword by remember(key.alias, selectedHostId) { mutableStateOf(hasSavedPassword) }
+    var password by remember(key.alias, selectedHostId) { mutableStateOf("") }
+    var passphrase by remember(key.alias) { mutableStateOf("") }
+    var useKeyForHost by remember(key.alias, selectedHostId) { mutableStateOf(true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Install public key") },
+        text = {
+            Column(
+                Modifier.heightIn(max = maxDialogHeight).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(key.name, style = MaterialTheme.typography.titleMedium)
+                Text("The server must already be trusted and allow password authentication for this one-time setup.")
+                Text("TARGET HOST", fontSize = 9.sp, letterSpacing = 1.4.sp, color = ArchivePalette.copper)
+                if (hosts.isEmpty()) {
+                    Text("Add a host first, then connect and choose Trust always for its fingerprint.")
+                } else {
+                    hosts.forEach { host ->
+                        AuthenticationOption(
+                            "${host.label}  ·  ${host.hostname}:${host.port}",
+                            selected = host.id == selectedHostId,
+                        ) { selectedHostId = host.id }
+                    }
+                    if (hasSavedPassword) {
+                        Row(
+                            Modifier.fillMaxWidth().toggleable(
+                                value = useSavedPassword,
+                                role = Role.Checkbox,
+                                onValueChange = { useSavedPassword = it },
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = useSavedPassword, onCheckedChange = null)
+                            Text("Use this host's saved password", modifier = Modifier.weight(1f))
+                        }
+                    }
+                    if (!hasSavedPassword || !useSavedPassword) {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Server password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                        )
+                    }
+                    if (key.publicOpenSsh.isBlank()) {
+                        OutlinedTextField(
+                            value = passphrase,
+                            onValueChange = { passphrase = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Private key passphrase (if set)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().toggleable(
+                            value = useKeyForHost,
+                            role = Role.Checkbox,
+                            onValueChange = { useKeyForHost = it },
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = useKeyForHost, onCheckedChange = null)
+                        Text("Use this key for future connections", modifier = Modifier.weight(1f))
+                    }
+                    if (useKeyForHost && hasSavedPassword) {
+                        Text(
+                            "Switching this host to key authentication removes its saved password.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ArchivePalette.muted,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = selectedHost != null && ((hasSavedPassword && useSavedPassword) || password.isNotEmpty()),
+                onClick = {
+                    selectedHost?.let { host ->
+                        onInstall(
+                            host,
+                            password.takeIf { !useSavedPassword || !hasSavedPassword },
+                            useSavedPassword && hasSavedPassword,
+                            passphrase.takeIf { key.publicOpenSsh.isBlank() && it.isNotEmpty() },
+                            useKeyForHost,
+                        )
+                    }
+                    password = ""
+                    passphrase = ""
+                },
+            ) { Text("Install key") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 @Composable

@@ -20,12 +20,13 @@ class RemoteTerminalBridge(
     onClosed: () -> Unit,
 ) {
     val terminalView = TerminalView(context, null)
+    val modifiers = TerminalModifierState()
     private val sessionClient = RemoteSessionClient(context, { terminalView }, onClosed)
     val session = TerminalSession("", "", emptyArray(), emptyArray(), scrollbackRows, sessionClient)
 
     init {
         terminalView.setTextSize(14)
-        terminalView.setTerminalViewClient(RemoteViewClient(context, terminalView) { columns, rows -> shell.resize(columns, rows) })
+        terminalView.setTerminalViewClient(RemoteViewClient(context, terminalView, modifiers) { columns, rows -> shell.resize(columns, rows) })
         terminalView.isFocusable = true
         terminalView.isFocusableInTouchMode = true
         session.initializeRemote(shell.input, shell.output, 80, 24, 9, 18, scrollbackRows)
@@ -75,6 +76,7 @@ private class RemoteSessionClient(
 private class RemoteViewClient(
     context: Context,
     private val view: TerminalView,
+    private val modifiers: TerminalModifierState,
     private val onSizeChanged: (Int, Int) -> Unit,
 ) : TerminalViewClient {
     private val inputMethod = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -89,13 +91,19 @@ private class RemoteViewClient(
     override fun isTerminalViewSelected() = true
     override fun copyModeChanged(copyMode: Boolean) = Unit
     override fun onKeyDown(keyCode: Int, e: KeyEvent, session: TerminalSession) = false
-    override fun onKeyUp(keyCode: Int, e: KeyEvent) = false
+    override fun onKeyUp(keyCode: Int, e: KeyEvent): Boolean {
+        modifiers.clear()
+        return false
+    }
     override fun onLongPress(event: MotionEvent) = false
-    override fun readControlKey() = false
-    override fun readAltKey() = false
+    override fun readControlKey() = modifiers.control
+    override fun readAltKey() = modifiers.alt
     override fun readShiftKey() = false
     override fun readFnKey() = false
-    override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession) = false
+    override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession): Boolean {
+        modifiers.clear()
+        return false
+    }
     override fun onEmulatorSet() {
         view.mEmulator?.let { onSizeChanged(it.mColumns, it.mRows) }
     }

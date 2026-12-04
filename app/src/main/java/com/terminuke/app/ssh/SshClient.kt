@@ -10,14 +10,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
-import java.io.ByteArrayOutputStream
-import java.io.DataOutputStream
-import java.math.BigInteger
-import java.security.MessageDigest
 import java.security.PublicKey
-import android.util.Base64
-import java.security.interfaces.ECPublicKey
-import java.security.interfaces.RSAPublicKey
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -89,7 +82,7 @@ class SshClient {
         client.timeout = 0
         client.addHostKeyVerifier(object : HostKeyVerifier {
             override fun verify(hostname: String, remotePort: Int, publicKey: PublicKey): Boolean =
-                trustVerifier(HostKeyInfo(hostname, remotePort, sshKeyType(publicKey), fingerprint(publicKey)))
+                trustVerifier(HostKeyInfo(hostname, remotePort, SshPublicKeyFormat.keyType(publicKey), SshPublicKeyFormat.fingerprintSha256(publicKey)))
 
             override fun findExistingAlgorithms(hostname: String, remotePort: Int): List<String> = emptyList()
         })
@@ -97,7 +90,7 @@ class SshClient {
             client.connect(host, port)
             when {
                 privateKeyPem != null -> {
-                    val provider = client.loadKeys(privateKeyPem.toString(Charsets.US_ASCII), keyPassphrase)
+                    val provider = SshPrivateKeyLoader.load(client, privateKeyPem, keyPassphrase)
                     client.authPublickey(username, provider)
                 }
                 interactiveAuth -> {
@@ -128,55 +121,4 @@ class SshClient {
         }
     }
 
-    private fun fingerprint(key: PublicKey): String = "SHA256:" + Base64.encodeToString(
-        MessageDigest.getInstance("SHA-256").digest(encodeSshPublicKey(key)),
-        Base64.NO_WRAP or Base64.NO_PADDING,
-    )
-
-    private fun sshKeyType(key: PublicKey): String = when (key) {
-        is RSAPublicKey -> "ssh-rsa"
-        is ECPublicKey -> "ecdsa-sha2-nistp${key.params.curve.field.fieldSize}"
-        else -> if (key.algorithm.equals("EdDSA", ignoreCase = true) || key.algorithm.equals("Ed25519", ignoreCase = true)) {
-            "ssh-ed25519"
-        } else {
-            throw IllegalArgumentException("Unsupported SSH server host-key algorithm: ${key.algorithm}")
-        }
-    }
-
-    private fun encodeSshPublicKey(key: PublicKey): ByteArray {
-        val output = ByteArrayOutputStream()
-        val data = DataOutputStream(output)
-        fun putString(value: ByteArray) { data.writeInt(value.size); data.write(value) }
-        fun putMpint(value: BigInteger) {
-            val bytes = value.toByteArray()
-            putString(bytes)
-        }
-        when (key) {
-            is RSAPublicKey -> {
-                putString("ssh-rsa".toByteArray())
-                putMpint(key.publicExponent)
-                putMpint(key.modulus)
-            }
-            is ECPublicKey -> {
-                val curve = "nistp${key.params.curve.field.fieldSize}"
-                putString("ecdsa-sha2-$curve".toByteArray())
-                putString(curve.toByteArray())
-                val coordinateSize = (key.params.curve.field.fieldSize + 7) / 8
-                val point = byteArrayOf(4) + key.w.affineX.toFixedBytes(coordinateSize) + key.w.affineY.toFixedBytes(coordinateSize)
-                putString(point)
-            }
-            else -> {
-                require(sshKeyType(key) == "ssh-ed25519") { "Unsupported SSH server host-key algorithm: ${key.algorithm}" }
-                putString("ssh-ed25519".toByteArray())
-                // RFC 8410 SubjectPublicKeyInfo ends with the raw 32-byte Ed25519 public key.
-                putString(key.encoded.takeLast(32).toByteArray())
-            }
-        }
-        return output.toByteArray()
-    }
-
-    private fun BigInteger.toFixedBytes(size: Int): ByteArray {
-        val bytes = toByteArray().let { if (it.size > size) it.copyOfRange(it.size - size, it.size) else it }
-        return ByteArray(size - bytes.size) + bytes
-    }
 }

@@ -25,13 +25,20 @@ object AndroidCryptoProvider {
     }
 }
 
-class CryptoManager(context: Context) {
+interface EncryptedBlobStore {
+    fun store(alias: String, value: ByteArray)
+    fun load(alias: String): ByteArray
+    fun delete(alias: String)
+    fun hasEncryptedFile(alias: String): Boolean
+}
+
+class CryptoManager(context: Context) : EncryptedBlobStore {
     private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val keyDirectory = File(context.filesDir, "keys").apply { mkdirs() }
 
     @Synchronized
-    fun store(alias: String, privatePem: ByteArray) {
-        val ivAndCiphertext = encrypt(alias, privatePem)
+    override fun store(alias: String, value: ByteArray) {
+        val ivAndCiphertext = encrypt(alias, value)
         val destination = File(keyDirectory, "$alias.enc")
         val temporary = File(keyDirectory, ".$alias.tmp")
         try {
@@ -44,7 +51,7 @@ class CryptoManager(context: Context) {
     }
 
     @Synchronized
-    fun load(alias: String): ByteArray {
+    override fun load(alias: String): ByteArray {
         val stored = File(keyDirectory, "$alias.enc").readBytes()
         require(stored.size > GCM_IV_BYTES) { "Encrypted key file is incomplete." }
         return Cipher.getInstance(TRANSFORMATION).run {
@@ -54,10 +61,12 @@ class CryptoManager(context: Context) {
     }
 
     @Synchronized
-    fun delete(alias: String) {
+    override fun delete(alias: String) {
         File(keyDirectory, "$alias.enc").delete()
         keyStore.deleteEntry(keyAlias(alias))
     }
+
+    override fun hasEncryptedFile(alias: String): Boolean = File(keyDirectory, "$alias.enc").isFile
 
     private fun encrypt(alias: String, value: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)

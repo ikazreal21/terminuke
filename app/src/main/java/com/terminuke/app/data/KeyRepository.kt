@@ -5,13 +5,12 @@ import com.terminuke.app.crypto.AndroidCryptoProvider
 import com.terminuke.app.crypto.CryptoManager
 import com.terminuke.app.data.db.KeyDao
 import com.terminuke.app.data.db.SshKeyEntity
+import com.terminuke.app.ssh.SshPublicKeyFormat
+import com.terminuke.app.ssh.SshPrivateKeyLoader
 import kotlinx.coroutines.flow.Flow
 import org.bouncycastle.jce.provider.BouncyCastleProvider
-import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
-import java.security.interfaces.RSAPublicKey
 import java.util.UUID
 
 class KeyRepository(private val dao: KeyDao, private val crypto: CryptoManager) {
@@ -27,7 +26,7 @@ class KeyRepository(private val dao: KeyDao, private val crypto: CryptoManager) 
         } finally {
             privatePem.fill(0)
         }
-        val publicKey = "ssh-ed25519 ${Base64.encodeToString(encodeOpenSshKey("ssh-ed25519", pair.public.encoded), Base64.NO_WRAP)}"
+        val publicKey = SshPublicKeyFormat.authorizedKeysLine(pair.public, name)
         return SshKeyEntity(alias, name.trim(), publicKey).also { dao.upsert(it) }
     }
 
@@ -42,17 +41,7 @@ class KeyRepository(private val dao: KeyDao, private val crypto: CryptoManager) 
         } finally {
             privatePem.fill(0)
         }
-        val publicKey = pair.public as RSAPublicKey
-        val blob = ByteArrayOutputStream()
-        fun put(value: ByteArray) {
-            blob.write(ByteBuffer.allocate(4).putInt(value.size).array())
-            blob.write(value)
-        }
-        fun putMpint(value: java.math.BigInteger) = put(value.toByteArray())
-        put("ssh-rsa".toByteArray(StandardCharsets.US_ASCII))
-        putMpint(publicKey.publicExponent)
-        putMpint(publicKey.modulus)
-        val authorizedKey = "ssh-rsa ${Base64.encodeToString(blob.toByteArray(), Base64.NO_WRAP)}"
+        val authorizedKey = SshPublicKeyFormat.authorizedKeysLine(pair.public, name)
         return SshKeyEntity(alias, name.trim(), authorizedKey, "rsa$bits").also { dao.upsert(it) }
     }
 
@@ -69,6 +58,12 @@ class KeyRepository(private val dao: KeyDao, private val crypto: CryptoManager) 
 
     suspend fun loadPrivatePem(alias: String): ByteArray = crypto.load(alias)
 
+    fun publicKeyLine(privatePem: ByteArray, passphrase: CharArray?): String {
+        AndroidCryptoProvider.install()
+        val keyPair = SshPrivateKeyLoader.loadKeyPair(privatePem, passphrase)
+        return SshPublicKeyFormat.authorizedKeysLine(keyPair.public, "terminuke")
+    }
+
     suspend fun delete(alias: String) {
         crypto.delete(alias)
         dao.delete(alias)
@@ -77,17 +72,5 @@ class KeyRepository(private val dao: KeyDao, private val crypto: CryptoManager) 
     private fun pem(type: String, bytes: ByteArray): ByteArray {
         val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP).chunked(64).joinToString("\n")
         return "-----BEGIN $type-----\n$encoded\n-----END $type-----\n".toByteArray(StandardCharsets.US_ASCII)
-    }
-
-    private fun encodeOpenSshKey(type: String, encodedPublicKey: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream()
-        val raw = encodedPublicKey.takeLast(32).toByteArray()
-        fun putString(bytes: ByteArray) {
-            out.write(ByteBuffer.allocate(4).putInt(bytes.size).array())
-            out.write(bytes)
-        }
-        putString(type.toByteArray(StandardCharsets.US_ASCII))
-        putString(raw)
-        return out.toByteArray()
     }
 }

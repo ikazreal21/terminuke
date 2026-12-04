@@ -17,6 +17,8 @@ A free, local-first Android SSH terminal. terminuke keeps saved hosts and SSH ke
 - Verify server host keys on first use. Review the SHA-256 fingerprint before choosing **Trust once** or **Trust always**; changed pinned keys are rejected.
 - Use an xterm/VT terminal with a touch-key row, copy/paste, scrollback, font sizing, and PTY resizing.
 - Generate Ed25519 and RSA-3072 keys or import PEM/OpenSSH private keys. Private key files are encrypted with AES-GCM using Android Keystore keys.
+- Optionally save a host password encrypted on-device, or keep entering it for each connection. From the key archive, install a saved key's public half into a trusted, password-authenticated server's `~/.ssh/authorized_keys`; the app can then switch that host to use the installed key.
+- Use the two-row terminal key bar for Ctrl/Alt chords, Home/End, Page Up/Down, Delete, arrows, and common shell symbols.
 - Export/import hosts as JSON. Passwords and private key material are not included.
 - Keep an active SSH connection in a foreground service with an ongoing notification and Disconnect action.
 
@@ -29,7 +31,7 @@ The MVP is single-session and Android-only. The host archive uses warm paper and
 - Android SDK Platform 34 and Android Build Tools 34.
 - Android 8.0 (API 26) or newer to install; testing is intended on Android 14 or newer.
 
-No API keys, cloud services, environment variables, or database server are required. Android Studio will create `local.properties` for the local SDK path; it is ignored by Git.
+Debug builds need no API keys, cloud services, or database server. Android Studio will create `local.properties` for the local SDK path; it is ignored by Git. Release signing uses the optional `TERMINUKE_SIGNING_PROPERTIES` path described below.
 
 ## Build the debug APK
 
@@ -90,7 +92,7 @@ For later app releases, keep the same private keystore and increment `versionCod
 ./gradlew :app:lintDebug
 ```
 
-The app unit tests currently cover host validation. The vendored Termux terminal-emulator unit tests run as part of `testDebugUnitTest`. Device/SSH integration testing is manual for now; use `docs/manual-test-checklist.md`.
+The app unit tests cover host validation, SSH key formatting/loading, terminal font scaling, and modifier state. The vendored Termux terminal-emulator unit tests run as part of `testDebugUnitTest`. Device/SSH integration testing is manual for now; use `docs/manual-test-checklist.md`.
 
 ## Try an SSH connection
 
@@ -124,7 +126,8 @@ The terminal emulator and view are vendored in `third_party/termux/` to make bui
 
 - Host addresses and connection preferences are stored locally in Room/DataStore. Hostnames are not encrypted in the database.
 - Private keys are stored in app-private files after AES-GCM encryption with keys managed by Android Keystore. Android automatic backup is disabled.
-- SSH passwords and keyboard-interactive responses are not saved. A password or challenge response is only used for the active connection.
+- SSH passwords are not saved by default. If you explicitly enable per-host password saving, the password is encrypted with AES-GCM and Android Keystore; saved entries are removed when that host is deleted or changed to a non-password auth type. Keyboard-interactive responses are never saved.
+- Installing a public key requires a previously pinned server fingerprint and password authentication for the one-time authorized_keys update. Key text is sent over the SSH channel's standard input, not interpolated into a shell command.
 - First-use host-key trust is a security decision: verify the fingerprint independently. A changed pinned key fails closed.
 - Terminal screenshots/Recents protection is an optional setting. Clipboard copy shows a reminder that copied text may remain in keyboard/clipboard history.
 - Do not put real private keys, passwords, signing keys, SDK paths, or machine-specific configuration into the repository. `.gitignore` excludes common local secret/signing files.
@@ -134,8 +137,10 @@ The terminal emulator and view are vendored in `third_party/termux/` to make bui
 - The current version has not yet had a real-device/SSH-server acceptance pass. Terminal IME behavior, key-provider compatibility, Android foreground service behavior, and PTY resizing still need manual testing.
 - Generated keys are encrypted at rest by the app, but are not additionally protected by a key passphrase at generation time. Passphrase-protected imported keys can be unlocked when connecting.
 - Imported key public-key preview and PuTTY `.ppk` conversion are not implemented.
+- Public-key installation does not yet have a dedicated SSH-server integration test; verify it manually on a server where password authentication is enabled.
 - There is no favorite toggle or full connection-history screen; hosts are ordered partly by most recent connection.
 - The connection does not automatically restore after the app process is killed.
+- Installing a public key requires password authentication and an already pinned host key; connect once and choose Trust always before installing.
 - See `docs/v2-backlog.md` for deliberately deferred features and `docs/manual-test-checklist.md` for verification steps.
 
 ## License

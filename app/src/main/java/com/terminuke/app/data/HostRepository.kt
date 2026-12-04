@@ -7,7 +7,7 @@ import com.terminuke.app.domain.HostValidator
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 
-class HostRepository(private val dao: HostDao) {
+class HostRepository(private val dao: HostDao, private val passwordVault: PasswordVault? = null) {
     fun observe(query: String): Flow<List<HostEntity>> = dao.observeHosts(query)
     suspend fun get(id: Long) = dao.get(id)
     suspend fun save(input: HostInput): Long {
@@ -23,7 +23,18 @@ class HostRepository(private val dao: HostDao) {
             ),
         )
     }
-    suspend fun delete(id: Long) = dao.delete(id)
+
+    suspend fun useKeyAuthentication(hostId: Long, keyAlias: String) {
+        require(keyAlias.isNotBlank()) { "Select a saved SSH key." }
+        val host = dao.get(hostId) ?: error("The selected host no longer exists.")
+        dao.upsert(host.copy(authType = "key", keyAlias = keyAlias))
+        passwordVault?.delete(hostId)
+    }
+
+    suspend fun delete(id: Long) {
+        passwordVault?.delete(id)
+        dao.delete(id)
+    }
     suspend fun touchConnected(id: Long) = dao.touchConnected(id, System.currentTimeMillis())
 
     suspend fun exportJson(): String {
